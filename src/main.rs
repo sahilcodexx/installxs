@@ -1,7 +1,9 @@
 mod catalog;
 mod db;
+mod distro;
 mod installer;
 mod models;
+mod runner;
 mod ui;
 
 use gpui::{App, AppContext as _, Application, Bounds, WindowBounds, WindowOptions, px, size};
@@ -75,18 +77,19 @@ fn main() {
     if let Some(ref arg) = initial_file {
         match arg.as_str() {
             "--help" | "-h" => {
-                println!("InstallXS - Universal Arch Linux Application Hub & Studio");
+                println!("InstallXS - Universal Linux Application Hub & Studio");
                 println!();
                 println!("USAGE:");
                 println!("    installxs [OPTIONS] [FILE]");
                 println!();
                 println!("OPTIONS:");
-                println!("    -h, --help       Print this help message");
-                println!("    -v, --version    Print version information");
-                println!("    --drop           Open directly into the Package Drop & Install Studio");
-                println!("    --list           List installed applications");
-                println!("    --updates        Check for available system updates");
-                println!("    --backup         Export machine migration manifest bundle");
+                println!("    -h, --help           Print this help message");
+                println!("    -v, --version        Print version information");
+                println!("    --drop               Open directly into the Package Drop & Install Studio");
+                println!("    --list               List installed applications");
+                println!("    --updates            Check for available system updates");
+                println!("    --notify-updates     Send a desktop notification if updates are pending");
+                println!("    --backup             Export machine migration manifest bundle");
                 println!();
                 println!("EXAMPLES:");
                 println!("    installxs                         # Launch GUI app hub");
@@ -107,7 +110,7 @@ fn main() {
                 return;
             }
             "--updates" => {
-                println!("Checking for available updates (Pacman, AUR, Flatpak)...");
+                println!("Checking for available updates...");
                 let updates = catalog::updates::check_system_updates();
                 if updates.is_empty() {
                     println!("All packages are up to date!");
@@ -116,6 +119,25 @@ fn main() {
                     for u in updates {
                         println!("  • {:<25} {} -> {}", u.package_name, u.current_version, u.new_version);
                     }
+                }
+                return;
+            }
+            "--notify-updates" => {
+                let updates = catalog::updates::check_system_updates();
+                if !updates.is_empty() && distro::detect_distro().has_notify_send {
+                    let preview: Vec<String> = updates
+                        .iter()
+                        .take(3)
+                        .map(|u| format!("{} -> {}", u.package_name, u.new_version))
+                        .collect();
+                    let body = format!(
+                        "{} update(s) ready ({})",
+                        updates.len(),
+                        preview.join(", ")
+                    );
+                    let _ = std::process::Command::new("notify-send")
+                        .args(["-a", "InstallXS", "Updates available", &body])
+                        .spawn();
                 }
                 return;
             }
@@ -151,14 +173,20 @@ fn main() {
         .with_assets(gpui_m3::Assets)
         .run(|cx: &mut App| {
             gpui_m3::init(cx);
-            gpui_m3::Theme::set_scheme(ui::desktop_scheme(true), true, cx);
+            let prefs = db::load_ui_prefs();
+            gpui_m3::Theme::set_scheme(
+                ui::theme::scheme_for_prefs(prefs.dark_mode, prefs.accent_seed, prefs.theme_style),
+                prefs.dark_mode,
+                cx,
+            );
+            let distro_title = format!("InstallXS - {}", distro::detect_distro().hub_subtitle());
 
             let bounds = Bounds::centered(None, size(px(1240.), px(800.)), cx);
             let win = cx.open_window(
                 WindowOptions {
                     window_bounds: Some(WindowBounds::Windowed(bounds)),
                     titlebar: Some(gpui::TitlebarOptions {
-                        title: Some("InstallXS - Arch Linux App Hub".into()),
+                        title: Some(distro_title.into()),
                         appears_transparent: false,
                         traffic_light_position: None,
                     }),
