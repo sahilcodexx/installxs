@@ -108,3 +108,119 @@ X-Installed-By=InstallXS
 "#
     )
 }
+
+pub fn update_desktop_launch_options(
+    source_desktop: &Path,
+    new_name: &str,
+    new_exec: &str,
+) -> Result<PathBuf, String> {
+    use crate::db;
+    use crate::runner;
+    use std::process::Command;
+    use std::time::Duration;
+
+    let raw = fs::read_to_string(source_desktop)
+        .map_err(|e| format!("Failed to read desktop entry: {e}"))?;
+
+    db::ensure_directories().map_err(|e| e.to_string())?;
+    let user_dir = db::user_applications_dir();
+    let dest_path = if source_desktop.starts_with(&user_dir) {
+        source_desktop.to_path_buf()
+    } else {
+        let fname = source_desktop
+            .file_name()
+            .ok_or_else(|| "Invalid desktop entry filename".to_string())?;
+        user_dir.join(fname)
+    };
+
+    let clean_name = new_name.trim();
+    let clean_exec = new_exec.trim();
+    let mut lines_out = Vec::new();
+    let mut in_entry = false;
+    let mut wrote_name = false;
+    let mut wrote_exec = false;
+
+    for line in raw.lines() {
+        let trimmed = line.trim();
+        if trimmed.starts_with('[') && trimmed.ends_with(']') {
+            if in_entry {
+                if !wrote_name && !clean_name.is_empty() {
+                    lines_out.push(format!("Name={clean_name}"));
+                    wrote_name = true;
+                }
+                if !wrote_exec && !clean_exec.is_empty() {
+                    lines_out.push(format!("Exec={clean_exec}"));
+                    wrote_exec = true;
+                }
+            }
+            in_entry = trimmed == "[Desktop Entry]";
+            lines_out.push(line.to_string());
+            continue;
+        }
+        if in_entry {
+            if trimmed.starts_with("Name=") && !clean_name.is_empty() {
+                lines_out.push(format!("Name={clean_name}"));
+                wrote_name = true;
+                continue;
+            }
+            if trimmed.starts_with("Exec=") && !clean_exec.is_empty() {
+                lines_out.push(format!("Exec={clean_exec}"));
+                wrote_exec = true;
+                continue;
+            }
+        }
+        lines_out.push(line.to_string());
+    }
+    if in_entry {
+        if !wrote_name && !clean_name.is_empty() {
+            lines_out.push(format!("Name={clean_name}"));
+        }
+        if !wrote_exec && !clean_exec.is_empty() {
+            lines_out.push(format!("Exec={clean_exec}"));
+        }
+    }
+
+    fs::write(&dest_path, lines_out.join("\n") + "\n")
+        .map_err(|e| format!("Failed to save desktop override: {e}"))?;
+
+    let mut db_cmd = Command::new("update-desktop-database");
+    db_cmd.arg(&user_dir);
+    let _ = runner::run_output(&mut db_cmd, None, Duration::from_secs(10));
+
+    Ok(dest_path)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn updates_name_and_exec_inside_user_desktop_entry() {
+        let path = std::env::temp_dir().join("installxs_test_edit_desktop.desktop");
+        fs::write(
+            &path,
+            "[Desktop Entry]\nType=Application\nName=OldName\nExec=/usr/bin/foo %U\n\n[Desktop Action New]\nName=New\nExec=/usr/bin/foo --new\n",
+        )
+        .unwrap();
+        let saved = update_desktop_launch_options(&path, "My App", "/usr/bin/foo --ozone-platform-hint=auto %U")
+            .unwrap();
+        let edited = fs::read_to_string(&saved).unwrap();
+        assert!(edited.contains("Name=My App"));
+        assert!(edited.contains("Exec=/usr/bin/foo --ozone-platform-hint=auto %U"));
+        assert!(edited.contains("Exec=/usr/bin/foo --new"));
+        let _ = fs::remove_file(&path);
+        let _ = fs::remove_file(&saved);
+    }
+
+    #[test]
+    fn parses_appimage_version_and_ignores_spec_version() {
+        let path = std::env::temp_dir().join("installxs_test_desktop_entry.desktop");
+        let content = "[Desktop Entry]\nType=Application\nVersion=1.0\nX-AppImage-Version=0.22.2.1\nName=Helium\nExec=helium %U\n";
+        fs::write(&path, content).unwrap();
+        let parsed = parse_desktop_file(&path).unwrap();
+        let _ = fs::remove_file(&path);
+        assert_eq!(parsed.name, "Helium");
+        assert_eq!(parsed.version.as_deref(), Some("0.22.2.1"));
+        assert!(!parsed.no_display);
+    }
+}
