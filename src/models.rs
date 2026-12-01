@@ -11,6 +11,10 @@ pub enum AppSource {
     Flatpak,
     Pacman,
     Aur,
+    Apt,
+    Dnf,
+    Zypper,
+    Snap,
     Manual,
 }
 
@@ -24,8 +28,16 @@ impl AppSource {
             AppSource::Flatpak => "Flatpak",
             AppSource::Pacman => "Pacman",
             AppSource::Aur => "AUR",
+            AppSource::Apt => "APT",
+            AppSource::Dnf => "DNF",
+            AppSource::Zypper => "Zypper",
+            AppSource::Snap => "Snap",
             AppSource::Manual => "Local",
         }
+    }
+
+    pub fn is_system_repo(&self) -> bool {
+        matches!(self, Self::Pacman | Self::Apt | Self::Dnf | Self::Zypper)
     }
 }
 
@@ -39,6 +51,8 @@ pub struct InstalledApp {
     pub exec: Option<String>,
     pub icon: Option<String>,
     pub desktop_file: Option<PathBuf>,
+    #[serde(default)]
+    pub package_name: Option<String>,
     pub install_date: Option<DateTime<Utc>>,
     pub installed_size: Option<u64>,
     pub is_managed_by_installxs: bool,
@@ -59,6 +73,7 @@ pub enum FileKind {
     TarBz2,
     Zip,
     Deb,
+    Rpm,
     ArchPkg,
     DesktopFile,
     ExecutableBinary,
@@ -111,6 +126,8 @@ pub struct AvailableUpdate {
     pub download_url: Option<String>,
     pub target_app_id: Option<String>,
     pub release_notes: Option<String>,
+    #[serde(default)]
+    pub checksum_url: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -142,8 +159,10 @@ pub struct AppReleaseSource {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum StoreSource {
+    Repo,
     Flathub,
     Aur,
+    Snap,
     AppImageHub,
 }
 
@@ -157,13 +176,64 @@ pub struct StorePackage {
     pub source: StoreSource,
     pub install_cmd: String,
     pub is_installed: bool,
+    #[serde(default)]
+    pub votes: Option<u64>,
+    #[serde(default)]
+    pub popularity: Option<String>,
+    #[serde(default)]
+    pub out_of_date: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct BackupBundle {
     pub export_date: DateTime<Utc>,
+    #[serde(default)]
+    pub distro_id: Option<String>,
+    #[serde(default)]
     pub arch_packages: Vec<String>,
+    #[serde(default)]
     pub aur_packages: Vec<String>,
+    #[serde(default)]
+    pub apt_packages: Vec<String>,
+    #[serde(default)]
+    pub dnf_packages: Vec<String>,
+    #[serde(default)]
+    pub zypper_packages: Vec<String>,
+    #[serde(default)]
     pub flatpaks: Vec<String>,
+    #[serde(default)]
     pub managed_apps: Vec<InstalledApp>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub enum ThemeStyle {
+    #[default]
+    TonalSpot,
+    Expressive,
+    Vibrant,
+    Monochrome,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UiPrefs {
+    pub dark_mode: bool,
+    pub accent_seed: Option<u32>,
+    #[serde(default)]
+    pub theme_style: ThemeStyle,
+    #[serde(default)]
+    pub pinned_ids: Vec<String>,
+    #[serde(default)]
+    pub preferred_aur_helper: Option<String>,
+}
+
+impl Default for UiPrefs {
+    fn default() -> Self {
+        Self {
+            dark_mode: true,
+            accent_seed: None,
+            theme_style: ThemeStyle::TonalSpot,
+            pinned_ids: Vec::new(),
+            preferred_aur_helper: None,
+        }
+    }
 }

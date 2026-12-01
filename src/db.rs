@@ -1,6 +1,9 @@
 use std::fs;
 use std::path::PathBuf;
+use std::sync::Once;
 use crate::models::{AppReleaseSource, InstalledApp, ManifestDatabase, ReleaseProvider};
+
+static SEED_DEFAULT_SOURCES: Once = Once::new();
 
 pub fn data_dir() -> PathBuf {
     dirs::data_local_dir()
@@ -32,11 +35,16 @@ pub fn update_sources_path() -> PathBuf {
     data_dir().join("update_sources.json")
 }
 
+pub fn rollback_dir() -> PathBuf {
+    data_dir().join("rollback")
+}
+
 pub fn ensure_directories() -> std::io::Result<()> {
     fs::create_dir_all(data_dir())?;
     fs::create_dir_all(apps_dir())?;
     fs::create_dir_all(bin_dir())?;
     fs::create_dir_all(user_applications_dir())?;
+    fs::create_dir_all(rollback_dir())?;
     Ok(())
 }
 
@@ -80,14 +88,7 @@ pub fn remove_app(app_id: &str) -> std::io::Result<Option<InstalledApp>> {
     Ok(removed)
 }
 
-#[allow(dead_code)]
-pub fn find_app(app_id: &str) -> Option<InstalledApp> {
-    let db = load_database();
-    db.apps.into_iter().find(|a| a.id == app_id)
-}
-
-pub fn load_update_sources() -> Vec<AppReleaseSource> {
-    ensure_default_sources();
+fn read_raw_update_sources() -> Vec<AppReleaseSource> {
     let path = update_sources_path();
     if !path.exists() {
         return Vec::new();
@@ -98,6 +99,11 @@ pub fn load_update_sources() -> Vec<AppReleaseSource> {
     }
 }
 
+pub fn load_update_sources() -> Vec<AppReleaseSource> {
+    SEED_DEFAULT_SOURCES.call_once(ensure_default_sources);
+    read_raw_update_sources()
+}
+
 pub fn save_update_sources(sources: &[AppReleaseSource]) -> std::io::Result<()> {
     ensure_directories()?;
     let path = update_sources_path();
@@ -105,16 +111,20 @@ pub fn save_update_sources(sources: &[AppReleaseSource]) -> std::io::Result<()> 
     fs::write(path, json)
 }
 
+fn matches_source(src: &AppReleaseSource, app_id: &str, norm_name: &str) -> bool {
+    src.app_id == app_id || src.app_name.trim().to_lowercase() == norm_name
+}
+
 pub fn get_update_source(app_id: &str, app_name: &str) -> Option<AppReleaseSource> {
     let sources = load_update_sources();
     let norm_name = app_name.trim().to_lowercase();
-    sources.into_iter().find(|s| s.app_id == app_id || s.app_name.trim().to_lowercase() == norm_name)
+    sources.into_iter().find(|s| matches_source(s, app_id, &norm_name))
 }
 
 pub fn set_update_source(source: AppReleaseSource) -> std::io::Result<()> {
     let mut sources = load_update_sources();
     let norm_name = source.app_name.trim().to_lowercase();
-    sources.retain(|s| s.app_id != source.app_id && s.app_name.trim().to_lowercase() != norm_name);
+    sources.retain(|s| !matches_source(s, &source.app_id, &norm_name));
     sources.push(source);
     save_update_sources(&sources)
 }
@@ -122,22 +132,14 @@ pub fn set_update_source(source: AppReleaseSource) -> std::io::Result<()> {
 pub fn remove_update_source(app_id: &str, app_name: &str) -> std::io::Result<()> {
     let mut sources = load_update_sources();
     let norm_name = app_name.trim().to_lowercase();
-    sources.retain(|s| s.app_id != app_id && s.app_name.trim().to_lowercase() != norm_name);
+    sources.retain(|s| !matches_source(s, app_id, &norm_name));
     save_update_sources(&sources)
 }
 
 pub fn ensure_default_sources() {
-    let path = update_sources_path();
-    let mut sources: Vec<AppReleaseSource> = if path.exists() {
-        fs::read_to_string(&path)
-            .ok()
-            .and_then(|c| serde_json::from_str(&c).ok())
-            .unwrap_or_default()
-    } else {
-        Vec::new()
-    };
+    let mut sources = read_raw_update_sources();
 
-    // Auto-seed Helium if installed on user system and not yet tracked
+    // Auto-seed Helium if installed on user system and not yet tracked.
     let has_helium = sources.iter().any(|s| s.app_name.eq_ignore_ascii_case("helium"));
     if !has_helium {
         let helium_exists = bin_dir().join("helium").exists()
@@ -157,4 +159,22 @@ pub fn ensure_default_sources() {
             let _ = save_update_sources(&sources);
         }
     }
+}
+
+pub fn ui_prefs_path() -> PathBuf {
+    data_dir().join("ui-prefs.json")
+}
+
+pub fn load_ui_prefs() -> crate::models::UiPrefs {
+    let path = ui_prefs_path();
+    fs::read_to_string(&path)
+        .ok()
+        .and_then(|s| serde_json::from_str(&s).ok())
+        .unwrap_or_default()
+}
+
+pub fn save_ui_prefs(prefs: &crate::models::UiPrefs) -> std::io::Result<()> {
+    ensure_directories()?;
+    let json = serde_json::to_string_pretty(prefs)?;
+    fs::write(ui_prefs_path(), json)
 }
