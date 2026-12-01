@@ -5,6 +5,8 @@ pub mod uninstaller;
 
 use std::fs;
 use std::path::Path;
+use std::sync::atomic::AtomicBool;
+use std::sync::Arc;
 use crate::models::{FileKind, InstallCandidate, InstalledApp};
 
 pub fn detect_candidate(path: &Path) -> Result<InstallCandidate, String> {
@@ -12,7 +14,8 @@ pub fn detect_candidate(path: &Path) -> Result<InstallCandidate, String> {
         return Err(format!("File does not exist: {:?}", path));
     }
 
-    let file_name = path.file_name()
+    let file_name = path
+        .file_name()
         .and_then(|n| n.to_str())
         .ok_or_else(|| "Invalid file name".to_string())?
         .to_string();
@@ -33,31 +36,31 @@ pub fn detect_candidate(path: &Path) -> Result<InstallCandidate, String> {
         FileKind::Zip
     } else if lower.ends_with(".deb") {
         FileKind::Deb
+    } else if lower.ends_with(".rpm") {
+        FileKind::Rpm
     } else if lower.ends_with(".pkg.tar.zst") || lower.ends_with(".pkg.tar.xz") {
         FileKind::ArchPkg
     } else if lower.ends_with(".desktop") {
         FileKind::DesktopFile
+    } else if is_elf_executable(path) {
+        FileKind::ExecutableBinary
     } else {
-        // Check if ELF binary
-        if is_elf_executable(path) {
-            FileKind::ExecutableBinary
-        } else {
-            FileKind::Unknown
-        }
+        FileKind::Unknown
     };
 
     if kind == FileKind::Unknown {
-        return Err(format!("Unsupported file format for '{}'. Supported: .AppImage, .tar.gz, .tar.xz, .zip, .deb, .pkg.tar.zst, executable binary", file_name));
+        return Err(format!(
+            "Unsupported format '{}'. Supported: .AppImage, .tar.gz, .tar.xz, .zip, .deb, .rpm, .pkg.tar.zst, binary",
+            file_name
+        ));
     }
-
-    let suggested_name = sanitize_app_name(&file_name);
 
     Ok(InstallCandidate {
         source_path: path.to_path_buf(),
-        file_name,
+        file_name: file_name.clone(),
         file_size,
         kind,
-        suggested_name,
+        suggested_name: sanitize_app_name(&file_name),
     })
 }
 
@@ -76,7 +79,7 @@ pub fn sanitize_app_name(file_name: &str) -> String {
     let mut name = file_name.to_string();
     let extensions = [
         ".appimage", ".tar.gz", ".tar.xz", ".tar.bz2", ".tgz", ".txz",
-        ".zip", ".deb", ".pkg.tar.zst", ".pkg.tar.xz", ".bin", ".desktop"
+        ".zip", ".deb", ".rpm", ".pkg.tar.zst", ".pkg.tar.xz", ".bin", ".desktop",
     ];
 
     for ext in extensions {
@@ -86,7 +89,6 @@ pub fn sanitize_app_name(file_name: &str) -> String {
         }
     }
 
-    // Strip common arch/version suffixes: e.g. -x86_64, -linux, -amd64, _amd64
     let suffixes = ["-x86_64", "_x86_64", "-amd64", "_amd64", "-linux", "_linux", "-x64", "_x64"];
     for suf in suffixes {
         if name.to_lowercase().ends_with(suf) {
@@ -94,38 +96,129 @@ pub fn sanitize_app_name(file_name: &str) -> String {
         }
     }
 
-    // Capitalize words or format cleanly
     name.replace(['-', '_'], " ").trim().to_string()
 }
 
-pub fn install_candidate(candidate: &InstallCandidate) -> Result<InstalledApp, String> {
+pub fn install_candidate_with_progress(
+    candidate: &InstallCandidate,
+    cancel: Option<&Arc<AtomicBool>>,
+    mut on_step: impl FnMut(&str),
+) -> Result<InstalledApp, String> {
     match candidate.kind {
-        FileKind::AppImage => appimage::install(candidate),
+        FileKind::AppImage => appimage::install(candidate, cancel, &mut on_step),
         FileKind::TarGz | FileKind::TarXz | FileKind::TarBz2 | FileKind::Zip => {
-            tarball::install(candidate)
+            tarball::install(candidate, cancel, &mut on_step)
         }
-        FileKind::Deb => deb::install(candidate),
-        FileKind::ExecutableBinary => install_single_binary(candidate),
-        FileKind::DesktopFile => install_single_desktop(candidate),
-        FileKind::ArchPkg => {
-            Err("Arch packages (.pkg.tar.zst) should be installed via 'sudo pacman -U <file>'".to_string())
+        FileKind::Deb => {
+            if crate::distro::detect_distro().pm == crate::distro::PackageManagerKind::Apt {
+                install_native_system_package(
+                    candidate,
+                    cancel,
+                    &mut on_step,
+                    crate::distro::PackageManagerKind::Apt,
+                )
+            } else {
+                deb::install(candidate, cancel, &mut on_step)
+            }
         }
+        FileKind::Rpm => install_native_system_package(
+            candidate,
+            cancel,
+            &mut on_step,
+            crate::distro::detect_distro().pm,
+        ),
+        FileKind::ExecutableBinary => {
+            on_step("Installing binary and launcher...");
+            install_single_binary(candidate)
+        }
+        FileKind::DesktopFile => {
+            on_step("Registering desktop entry...");
+            install_single_desktop(candidate)
+        }
+        FileKind::ArchPkg => install_native_system_package(
+            candidate,
+            cancel,
+            &mut on_step,
+            crate::distro::PackageManagerKind::Pacman,
+        ),
         FileKind::Unknown => Err("Unknown or unsupported file format".to_string()),
     }
 }
 
+fn install_native_system_package(
+    candidate: &InstallCandidate,
+    cancel: Option<&Arc<AtomicBool>>,
+    on_step: &mut dyn FnMut(&str),
+    pm: crate::distro::PackageManagerKind,
+) -> Result<InstalledApp, String> {
+    use chrono::Utc;
+    use std::process::Command;
+    use std::time::Duration;
+    use crate::distro::PackageManagerKind;
+    use crate::runner;
+
+    let path_str = candidate.source_path.to_string_lossy().to_string();
+    let mut cmd = Command::new("pkexec");
+    match (&candidate.kind, pm) {
+        (FileKind::ArchPkg, _) => {
+            if !crate::distro::command_exists("pacman") {
+                return Err("Cannot install .pkg.tar.zst: pacman is not installed on this distro".to_string());
+            }
+            on_step("Installing local Arch package via pacman -U...");
+            cmd.args(["pacman", "-U", "--noconfirm", &path_str]);
+        }
+        (FileKind::Deb, PackageManagerKind::Apt) => {
+            on_step("Installing .deb package via apt-get...");
+            cmd.args(["apt-get", "install", "-y", &path_str]);
+        }
+        (FileKind::Rpm, PackageManagerKind::Dnf) => {
+            on_step("Installing .rpm package via dnf...");
+            cmd.args(["dnf", "install", "-y", &path_str]);
+        }
+        (FileKind::Rpm, PackageManagerKind::Zypper) => {
+            on_step("Installing .rpm package via zypper...");
+            cmd.args(["zypper", "--non-interactive", "install", &path_str]);
+        }
+        (FileKind::Rpm, _) => {
+            return Err("No RPM package manager (dnf/zypper) available on this distro".to_string());
+        }
+        _ => return Err("Unsupported native package install combination".to_string()),
+    }
+
+    runner::run_streaming(&mut cmd, cancel, Some(Duration::from_secs(600)), &mut |_| {})?;
+
+    Ok(InstalledApp {
+        id: format!("native:{}", slugify(&candidate.suggested_name)),
+        name: candidate.suggested_name.clone(),
+        version: None,
+        comment: Some(format!("Installed via {}", pm.label())),
+        source: pm.system_source(),
+        exec: None,
+        icon: None,
+        desktop_file: None,
+        package_name: None,
+        install_date: Some(Utc::now()),
+        installed_size: Some(candidate.file_size),
+        is_managed_by_installxs: false,
+        install_path: None,
+        installed_files: Vec::new(),
+    })
+}
+
 fn install_single_binary(candidate: &InstallCandidate) -> Result<InstalledApp, String> {
     use std::os::unix::fs::PermissionsExt;
+    use std::process::Command;
+    use std::time::Duration;
     use chrono::Utc;
     use crate::catalog::desktop_parser::generate_desktop_entry;
     use crate::db;
+    use crate::runner;
 
     db::ensure_directories().map_err(|e| e.to_string())?;
     let slug = slugify(&candidate.suggested_name);
     let target_bin = db::bin_dir().join(&slug);
 
     fs::copy(&candidate.source_path, &target_bin).map_err(|e| e.to_string())?;
-
     let mut perms = fs::metadata(&target_bin).map_err(|e| e.to_string())?.permissions();
     perms.set_mode(0o755);
     fs::set_permissions(&target_bin, perms).map_err(|e| e.to_string())?;
@@ -140,6 +233,10 @@ fn install_single_binary(candidate: &InstallCandidate) -> Result<InstalledApp, S
     );
     fs::write(&desktop_path, desktop_content).map_err(|e| e.to_string())?;
 
+    let mut db_cmd = Command::new("update-desktop-database");
+    db_cmd.arg(db::user_applications_dir());
+    let _ = runner::run_output(&mut db_cmd, None, Duration::from_secs(10));
+
     let app = InstalledApp {
         id: format!("installxs:{}", slug),
         name: candidate.suggested_name.clone(),
@@ -149,6 +246,7 @@ fn install_single_binary(candidate: &InstallCandidate) -> Result<InstalledApp, S
         exec: Some(target_bin.to_string_lossy().to_string()),
         icon: None,
         desktop_file: Some(desktop_path.clone()),
+        package_name: None,
         install_date: Some(Utc::now()),
         installed_size: Some(candidate.file_size),
         is_managed_by_installxs: true,
@@ -175,12 +273,13 @@ fn install_single_desktop(candidate: &InstallCandidate) -> Result<InstalledApp, 
     let app = InstalledApp {
         id: format!("installxs:{}", slug),
         name: parsed.as_ref().map(|p| p.name.clone()).unwrap_or_else(|| candidate.suggested_name.clone()),
-        version: None,
+        version: parsed.as_ref().and_then(|p| p.version.clone()),
         comment: parsed.as_ref().and_then(|p| p.comment.clone()),
         source: crate::models::AppSource::InstallXs,
         exec: parsed.as_ref().and_then(|p| p.exec.clone()),
         icon: parsed.as_ref().and_then(|p| p.icon.clone()),
         desktop_file: Some(target_desktop.clone()),
+        package_name: None,
         install_date: Some(Utc::now()),
         installed_size: Some(candidate.file_size),
         is_managed_by_installxs: true,
@@ -210,7 +309,7 @@ pub fn scan_downloaded_packages() -> Vec<InstallCandidate> {
 
     let extensions = [
         ".appimage", ".tar.gz", ".tar.xz", ".tar.bz2", ".tgz", ".txz",
-        ".zip", ".deb", ".pkg.tar.zst", ".pkg.tar.xz"
+        ".zip", ".deb", ".rpm", ".pkg.tar.zst", ".pkg.tar.xz",
     ];
 
     if let Ok(entries) = fs::read_dir(&downloads) {
@@ -218,16 +317,16 @@ pub fn scan_downloaded_packages() -> Vec<InstallCandidate> {
             .flatten()
             .map(|e| e.path())
             .filter(|p| {
-                if let Some(name) = p.file_name().and_then(|n| n.to_str()) {
-                    let lower = name.to_lowercase();
-                    extensions.iter().any(|ext| lower.ends_with(ext))
-                } else {
-                    false
-                }
+                p.file_name()
+                    .and_then(|n| n.to_str())
+                    .map(|name| {
+                        let lower = name.to_lowercase();
+                        extensions.iter().any(|ext| lower.ends_with(ext))
+                    })
+                    .unwrap_or(false)
             })
             .collect();
 
-        // Sort newest first
         files.sort_by(|a, b| {
             let meta_a = a.metadata().and_then(|m| m.modified()).ok();
             let meta_b = b.metadata().and_then(|m| m.modified()).ok();
